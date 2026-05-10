@@ -5,14 +5,17 @@
 #include "AbstractUITask.h"
 
 /*------------ Frame Protocol --------------*/
+// v11 = features_v2 bitfield appended to DEVICE_INFO response
+//       (per-key-send fork — see firmware-patch/README.md in the
+//       remoteterm-meshcore worktree this branch was prepared from)
 #define FIRMWARE_VER_CODE 11
 
 #ifndef FIRMWARE_BUILD_DATE
-#define FIRMWARE_BUILD_DATE "19 Apr 2026"
+#define FIRMWARE_BUILD_DATE "10 May 2026"
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.15.0"
+#define FIRMWARE_VERSION "v1.15.0+pks1"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
@@ -24,6 +27,7 @@
 #endif
 
 #include "DataStore.h"
+#include "IdentityCache.h"
 #include "NodePrefs.h"
 
 #include <RTClib.h>
@@ -163,6 +167,21 @@ protected:
     pending_login = pending_status = pending_telemetry = pending_discovery = pending_req = 0;
   }
 
+  // ---- Per-key send extension (feature/per-key-send) -----------------
+  // Send a DM to ``recipient`` signed/encrypted under the keypair in
+  // ``sender`` (any LocalIdentity, typically a host slot from
+  // _identity_cache). Mirrors BaseChatMesh::sendMessage but skips the
+  // ContactInfo shared-secret cache, which is keyed on self_id.
+  int sendMessageWithKey(const mesh::LocalIdentity& sender,
+                         const ContactInfo& recipient,
+                         uint32_t timestamp, uint8_t attempt,
+                         const char* text, uint32_t& expected_ack,
+                         uint32_t& est_timeout);
+
+  // Build a self-style advert under ``sender``'s keypair using the
+  // device's stored display name and (optionally) coordinates.
+  mesh::Packet* createAdvertWithKey(const mesh::LocalIdentity& sender);
+
 public:
   void savePrefs() { _store->savePrefs(_prefs, sensors.node_lat, sensors.node_lon); }
 
@@ -222,6 +241,8 @@ private:
   unsigned long dirty_contacts_expiry;
 
   TransportKey send_scope;
+
+  IdentityCache _identity_cache;
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];
   uint8_t out_frame[MAX_FRAME_SIZE + 1];

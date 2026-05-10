@@ -61,11 +61,24 @@
 #define CMD_SEND_CHANNEL_DATA         62
 #define CMD_SET_DEFAULT_FLOOD_SCOPE   63
 #define CMD_GET_DEFAULT_FLOOD_SCOPE   64
+// Per-key send extension (feature/per-key-send fork). Sequential after the
+// last upstream-reserved command. Commands 65..67 must be defended if
+// upstream ever uses them — bump these and the matching constants in
+// app/services/per_key_send.py if there's a collision.
+#define CMD_LOAD_KEY_SLOT             65
+#define CMD_SEND_MSG_WITH_KEY         66
+#define CMD_SEND_ADVERT_WITH_KEY      67
 
 // Stats sub-types for CMD_GET_STATS
 #define STATS_TYPE_CORE               0
 #define STATS_TYPE_RADIO              1
 #define STATS_TYPE_PACKETS             2
+
+// features_v2 bitfield (DEVICE_INFO trailing field, v11+).
+// Existing bits stay stable; new firmware features add bits as they ship.
+// The companion app reads this at connect time and gates new code paths
+// behind the relevant bit so old firmware keeps working unchanged.
+#define FEATURE_V2_PER_KEY_SEND       0x0001  // CMD_LOAD_KEY_SLOT / SEND_MSG_WITH_KEY / SEND_ADVERT_WITH_KEY
 
 #define RESP_CODE_OK                  0
 #define RESP_CODE_ERR                 1
@@ -891,6 +904,10 @@ void MyMesh::begin(bool has_display) {
     _store->saveMainIdentity(self_id);
   }
 
+  // Per-key send extension: bind slot 0 to the device's flash identity.
+  // Slots 1..3 stay unloaded until the host issues LOAD_KEY_SLOT.
+  _identity_cache.bindDeviceIdentity(self_id);
+
 // if name is provided as a build flag, use that as default node name instead
 #ifdef ADVERT_NAME
   strcpy(_prefs.node_name, ADVERT_NAME);
@@ -1011,6 +1028,11 @@ void MyMesh::handleCmdFrame(size_t len) {
     i += 20;
     out_frame[i++] = _prefs.client_repeat;   // v9+
     out_frame[i++] = _prefs.path_hash_mode;  // v10+
+    // features_v2 (v11+, feature/per-key-send): little-endian uint16 bitfield.
+    // Older clients stop reading at v10 and ignore these trailing bytes.
+    uint16_t features_v2 = FEATURE_V2_PER_KEY_SEND;
+    memcpy(&out_frame[i], &features_v2, 2);
+    i += 2;
     _serial->writeFrame(out_frame, i);
   } else if (cmd_frame[0] == CMD_APP_START &&
              len >= 8) { // sent when app establishes connection, respond with node ID
@@ -1470,6 +1492,8 @@ void MyMesh::handleCmdFrame(size_t len) {
         identity.readFrom(&cmd_frame[1], 64);
         if (_store->saveMainIdentity(identity)) {
           self_id = identity;
+          // Keep slot 0 in sync with the new flash identity.
+          _identity_cache.bindDeviceIdentity(self_id);
           writeOKFrame();
           // re-load contacts, to invalidate ecdh shared_secrets
           resetContacts();
@@ -1946,6 +1970,82 @@ void MyMesh::handleCmdFrame(size_t len) {
       memcpy(&out_frame[i], &r->upper_freq, 4); i += 4;
     }
     _serial->writeFrame(out_frame, i);
+
+  // ---- Per-key send extension (feature/per-key-send) ---------------------
+  } else if (cmd_frame[0] == CMD_LOAD_KEY_SLOT && len >= 1 + 1 + 64) {
+    uint8_t slot_idx = cmd_frame[1];
+    if (slot_idx < IdentityCache::kHostSlotMin || slot_idx > IdentityCache::kHostSlotMax) {
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);  // slot 0 reserved for device flash identity
+    } else if (!_identity_cache.loadHostSlot(slot_idx, &cmd_frame[2])) {
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);  // invalid private key (validatePrivateKey failed)
+    } else {
+      writeOKFrame();
+    }
+  } else if (cmd_frame[0] == CMD_SEND_MSG_WITH_KEY && len >= 1 + 1 + 1 + 4 + 6) {
+    // payload: cmd(1) slot_idx(1) attempt(1) timestamp(4) pub_key_prefix(6) text(*)
+    uint8_t slot_idx = cmd_frame[1];
+    uint8_t attempt = cmd_frame[2];
+    uint32_t msg_timestamp;
+    memcpy(&msg_timestamp, &cmd_frame[3], 4);
+    uint8_t* pub_key_prefix = &cmd_frame[7];
+    int i = 7 + 6;
+
+    const mesh::LocalIdentity* sender = _identity_cache.slot(slot_idx);
+    ContactInfo* recipient = lookupContactByPubKey(pub_key_prefix, 6);
+    if (sender == nullptr) {
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);  // slot unloaded or out of range
+    } else if (recipient == nullptr) {
+      writeErrFrame(ERR_CODE_NOT_FOUND);    // unknown recipient
+    } else {
+      char* text = (char*)&cmd_frame[i];
+      int tlen = len - i;
+      text[tlen] = 0;  // ensure null
+      uint32_t expected_ack;
+      uint32_t est_timeout;
+      int result = sendMessageWithKey(*sender, *recipient, msg_timestamp,
+                                      attempt, text, expected_ack, est_timeout);
+      if (result == MSG_SEND_FAILED) {
+        writeErrFrame(ERR_CODE_TABLE_FULL);
+      } else {
+        if (expected_ack) {
+          // Track ACK against the recipient (same as legacy CMD_SEND_TXT_MSG path).
+          // The recipient's perspective of the sender doesn't matter for the
+          // CRC match — the ACK hash is what matters.
+          expected_ack_table[next_ack_idx].msg_sent = _ms->getMillis();
+          expected_ack_table[next_ack_idx].ack = expected_ack;
+          expected_ack_table[next_ack_idx].contact = recipient;
+          next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
+        }
+        out_frame[0] = RESP_CODE_SENT;
+        out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+        memcpy(&out_frame[2], &expected_ack, 4);
+        memcpy(&out_frame[6], &est_timeout, 4);
+        _serial->writeFrame(out_frame, 10);
+      }
+    }
+  } else if (cmd_frame[0] == CMD_SEND_ADVERT_WITH_KEY && len >= 1 + 1 + 1) {
+    uint8_t slot_idx = cmd_frame[1];
+    bool flood = cmd_frame[2] != 0;
+
+    const mesh::LocalIdentity* sender = _identity_cache.slot(slot_idx);
+    if (sender == nullptr) {
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+    } else {
+      mesh::Packet* pkt = createAdvertWithKey(*sender);
+      if (pkt == nullptr) {
+        writeErrFrame(ERR_CODE_TABLE_FULL);
+      } else {
+        if (flood) {
+          unsigned long delay_millis = 0;
+          TransportKey default_scope;
+          memcpy(&default_scope.key, _prefs.default_scope_key, sizeof(default_scope.key));
+          sendFloodScoped(default_scope, pkt, delay_millis);
+        } else {
+          sendZeroHop(pkt);
+        }
+        writeOKFrame();
+      }
+    }
   } else {
     writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
     MESH_DEBUG_PRINTLN("ERROR: unknown command: %02X", cmd_frame[0]);
@@ -2190,4 +2290,79 @@ bool MyMesh::advert() {
   } else {
     return false;
   }
+}
+
+// ---- Per-key send extension (feature/per-key-send) -----------------------
+//
+// These helpers mirror sendMessage / createSelfAdvert but accept any
+// LocalIdentity rather than implicitly using self_id. They skip the
+// ContactInfo shared-secret cache (which is keyed on self_id) and compute
+// the per-recipient shared secret freshly from the slot's keypair.
+//
+// Naming note: per-slot display names are an extension reserved for a
+// future protocol version. v1 of this patch advertises under the device's
+// stored node_name regardless of slot. The mesh distinguishes identities
+// by their pub_key (the src_hash in DM packets); the human-readable name
+// in adverts is auxiliary metadata.
+
+int MyMesh::sendMessageWithKey(const mesh::LocalIdentity& sender,
+                               const ContactInfo& recipient,
+                               uint32_t timestamp, uint8_t attempt,
+                               const char* text, uint32_t& expected_ack,
+                               uint32_t& est_timeout) {
+  int text_len = strlen(text);
+  if (text_len > MAX_TEXT_LEN) return MSG_SEND_FAILED;
+  if (attempt > 3 && text_len > MAX_TEXT_LEN - 2) return MSG_SEND_FAILED;
+
+  uint8_t temp[5 + MAX_TEXT_LEN + 1 + 1];  // +1 for null, +1 for hidden attempt byte
+  memcpy(temp, &timestamp, 4);
+  temp[4] = (attempt & 3);
+  memcpy(&temp[5], text, text_len + 1);
+
+  // Compute expected ACK against the sender slot's pubkey, NOT self_id.
+  mesh::Utils::sha256((uint8_t*)&expected_ack, 4, temp, 5 + text_len,
+                      sender.pub_key, PUB_KEY_SIZE);
+
+  int len = 5 + text_len;
+  if (attempt > 3) {
+    temp[len++] = 0;
+    temp[len++] = attempt;
+  }
+
+  // Compute shared secret fresh — don't touch the recipient's cached one
+  // (it's bound to self_id, and a different sender would silently corrupt it).
+  uint8_t shared_secret[PUB_KEY_SIZE];
+  sender.calcSharedSecret(shared_secret, recipient.id);
+
+  mesh::Packet* pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, recipient.id,
+                                     shared_secret, temp, len);
+  if (pkt == NULL) return MSG_SEND_FAILED;
+
+  uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+
+  int rc;
+  if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
+    sendFloodScoped(recipient, pkt);
+    txt_send_timeout = futureMillis(est_timeout = calcFloodTimeoutMillisFor(t));
+    rc = MSG_SEND_SENT_FLOOD;
+  } else {
+    sendDirect(pkt, recipient.out_path, recipient.out_path_len);
+    txt_send_timeout = futureMillis(est_timeout = calcDirectTimeoutMillisFor(t, recipient.out_path_len));
+    rc = MSG_SEND_SENT_DIRECT;
+  }
+  return rc;
+}
+
+mesh::Packet* MyMesh::createAdvertWithKey(const mesh::LocalIdentity& sender) {
+  uint8_t app_data[MAX_ADVERT_DATA_SIZE];
+  uint8_t app_data_len;
+  if (_prefs.advert_loc_policy == ADVERT_LOC_NONE) {
+    AdvertDataBuilder builder(ADV_TYPE_CHAT, _prefs.node_name);
+    app_data_len = builder.encodeTo(app_data);
+  } else {
+    AdvertDataBuilder builder(ADV_TYPE_CHAT, _prefs.node_name,
+                              sensors.node_lat, sensors.node_lon);
+    app_data_len = builder.encodeTo(app_data);
+  }
+  return createAdvert(sender, app_data, app_data_len);
 }
