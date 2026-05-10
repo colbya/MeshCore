@@ -261,6 +261,7 @@ private:
     unsigned long msg_sent;
     uint32_t ack;
     ContactInfo* contact;
+    uint8_t sender_slot;  // 0 = device flash identity (stock), 1..3 = per-key slots
   };
   #define EXPECTED_ACK_TABLE_SIZE 8
   AckTableEntry expected_ack_table[EXPECTED_ACK_TABLE_SIZE]; // circular table

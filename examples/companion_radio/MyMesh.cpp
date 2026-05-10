@@ -428,7 +428,13 @@ ContactInfo*  MyMesh::processAck(const uint8_t *data) {
       memcpy(&out_frame[1], data, 4);
       uint32_t trip_time = _ms->getMillis() - expected_ack_table[i].msg_sent;
       memcpy(&out_frame[5], &trip_time, 4);
-      _serial->writeFrame(out_frame, 9);
+      // v11+: sender_slot id so the host can route the confirmation to
+      // the correct per-identity outbox. Stock-path entries default to
+      // slot 0 (device flash identity); per-key entries carry the slot
+      // their CMD_SEND_MSG_WITH_KEY used. Older clients stop reading at
+      // 9 bytes and ignore the trailing byte.
+      out_frame[9] = expected_ack_table[i].sender_slot;
+      _serial->writeFrame(out_frame, 10);
 
       // NOTE: the same ACK can be received multiple times!
       expected_ack_table[i].ack = 0; // clear expected hash, now that we have received ACK
@@ -1108,6 +1114,8 @@ void MyMesh::handleCmdFrame(size_t len) {
           expected_ack_table[next_ack_idx].msg_sent = _ms->getMillis(); // add to circular table
           expected_ack_table[next_ack_idx].ack = expected_ack;
           expected_ack_table[next_ack_idx].contact = recipient;
+          // Stock CMD_SEND_TXT_MSG always uses self_id = slot 0.
+          expected_ack_table[next_ack_idx].sender_slot = 0;
           next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
         }
 
@@ -1996,6 +2004,13 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);  // slot unloaded or out of range
     } else if (recipient == nullptr) {
       writeErrFrame(ERR_CODE_NOT_FOUND);    // unknown recipient
+    } else if (txt_send_timeout != 0) {
+      // Stock-path send is already in flight. txt_send_timeout is a single
+      // global slot inherited from BaseChatMesh; if we wrote a new value here
+      // the prior send's timeout would be silently lost. Tell the host to
+      // retry once the in-flight DM resolves (host already serializes via
+      // the bot send lock, but defend against the race anyway).
+      writeErrFrame(ERR_CODE_BAD_STATE);
     } else {
       char* text = (char*)&cmd_frame[i];
       int tlen = len - i;
@@ -2008,19 +2023,21 @@ void MyMesh::handleCmdFrame(size_t len) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
         if (expected_ack) {
-          // Track ACK against the recipient (same as legacy CMD_SEND_TXT_MSG path).
-          // The recipient's perspective of the sender doesn't matter for the
-          // CRC match — the ACK hash is what matters.
+          // Track ACK against the recipient + sender slot. The slot id is
+          // surfaced in PUSH_CODE_SEND_CONFIRMED so the host can route the
+          // confirmation to the correct per-identity outbox.
           expected_ack_table[next_ack_idx].msg_sent = _ms->getMillis();
           expected_ack_table[next_ack_idx].ack = expected_ack;
           expected_ack_table[next_ack_idx].contact = recipient;
+          expected_ack_table[next_ack_idx].sender_slot = slot_idx;
           next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
         }
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], &expected_ack, 4);
         memcpy(&out_frame[6], &est_timeout, 4);
-        _serial->writeFrame(out_frame, 10);
+        out_frame[10] = slot_idx;  // v11+: slot id echoed back so host can route ACK
+        _serial->writeFrame(out_frame, 11);
       }
     }
   } else if (cmd_frame[0] == CMD_SEND_ADVERT_WITH_KEY && len >= 1 + 1 + 1) {
