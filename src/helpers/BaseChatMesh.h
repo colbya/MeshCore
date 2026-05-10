@@ -62,7 +62,6 @@ class BaseChatMesh : public mesh::Mesh {
   int num_contacts;
   int sort_array[MAX_CONTACTS];
   int matching_peer_indexes[MAX_SEARCH_RESULTS];
-  unsigned long txt_send_timeout;
 #ifdef MAX_GROUP_CHANNELS
   ChannelDetails channels[MAX_GROUP_CHANNELS];
   int num_channels;  // only for addChannel()
@@ -75,6 +74,12 @@ class BaseChatMesh : public mesh::Mesh {
   void sendAckTo(const ContactInfo& dest, uint32_t ack_hash);
 
 protected:
+  // Promoted from private to protected so subclasses (e.g. MyMesh's per-key
+  // send extension) can read/write the single-flight send timeout. The
+  // timeout is checked in BaseChatMesh::loop() and cleared on ACK; any
+  // path that writes a packet expecting an ACK must populate it.
+  unsigned long txt_send_timeout;
+
   BaseChatMesh(mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::PacketManager& mgr, mesh::MeshTables& tables)
       : mesh::Mesh(radio, ms, rng, rtc, mgr, tables)
   { 
